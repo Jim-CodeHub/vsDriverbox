@@ -8,6 +8,7 @@
 """
 
 import socket, threading, struct, queue, time, os, re
+from .HsAutoPrintPort import HPE_ERROR_RECV_TASK_NOT_STOP_OR_FINISH, HPE_ERROR_SEND_TASK_NOT_STOP_OR_FINISH, HPE_ERROR_WRITE_MEMORY_NOT_ENOUGH, HPE_SUCCESS, HsAutoPrintPort, get_error_name
 
 
 class Printer(object):
@@ -84,6 +85,13 @@ class Printer(object):
         self.server_socket = None
         self.target_socket = None
         self.target_connected = False
+        self.hs_port = None
+        self.hs_task_started = False
+        self.hs_sent_task_size = 0
+        self.hs_lock = threading.RLock()
+        self.stop_lock = threading.RLock()
+        self.forward_state_lock = threading.Lock()
+        self.forward_active = False
         # Increase queue depth to 512, with 1MB chunk size, user-level buffer can reach 512MB
         self.forward_queue = queue.Queue(maxsize=512)
         self.index = 0
@@ -214,6 +222,63 @@ class Printer(object):
             return self._set_prt_header(header, length)
         return self._set_header(header, length)
 
+    def _start_hs_task(self):
+        deadline = time.monotonic() + self.target_timeout
+
+        while self.running:
+            with self.hs_lock:
+                error_code = self.hs_port.start_task()
+
+                if error_code == HPE_SUCCESS:
+                    self.hs_task_started = True
+                    self.hs_sent_task_size = 0
+                    self._log("HS DLL send task started")
+
+                    return None
+
+                if error_code in (HPE_ERROR_SEND_TASK_NOT_STOP_OR_FINISH, HPE_ERROR_RECV_TASK_NOT_STOP_OR_FINISH):
+                    self.hs_port.stop_task()
+                else:
+                    return f"StartSendRipTask_Rip failed with code {error_code}: {get_error_name(error_code)}"
+
+            if time.monotonic() >= deadline:
+                return f"HS DLL send task start timed out: {get_error_name(error_code)}"
+
+            time.sleep(0.1)
+
+        return None
+
+    def _send_hs_chunk(self, chunk):
+        if not self.hs_task_started:
+            error = self._start_hs_task()
+            if error or not self.running:
+                return error
+
+        deadline = time.monotonic() + self.target_timeout
+
+        while self.running:
+            with self.hs_lock:
+                error_code = self.hs_port.send(chunk)
+                if error_code == HPE_SUCCESS:
+                    expected_size = self.hs_sent_task_size + len(chunk)
+                    actual_size = self.hs_port.get_all_write_size()
+                    if actual_size != expected_size:
+                        return f"HS DLL write size mismatch: expected {expected_size}, got {actual_size}"
+
+                    self.hs_sent_task_size = expected_size
+
+                    return None
+
+            if error_code != HPE_ERROR_WRITE_MEMORY_NOT_ENOUGH:
+                return f"SendDataAutoPrintPort_Rip failed with code {error_code}: {get_error_name(error_code)}"
+
+            if time.monotonic() >= deadline:
+                return "HS DLL write timed out while waiting for shared-memory space"
+
+            time.sleep(0.05)
+
+        return None
+
     def start(self):
         """Start driver: Connect to target server and start local listening service.
 
@@ -224,6 +289,8 @@ class Printer(object):
         """
         self.running = True
         self.index = 0
+        self.hs_task_started = False
+        self.hs_sent_task_size = 0
         
         # 1. Attempt to connect to target server (Only if mode is TCP/IP)
         if self.forward_mode == "TCP/IP" and not self.target_connected:
@@ -241,9 +308,22 @@ class Printer(object):
                 self.stop(err_msg)
                 return False, err_msg
         elif self.forward_mode == "HS DLL":
-            self._log("Forwarding mode set to HS DLL (Simulation mode, no TCP connection)")
-            # In a real scenario, you might load a DLL here.
-            self.target_connected = True
+            try:
+                self.hs_port = HsAutoPrintPort()
+                error_code = self.hs_port.open()
+                if error_code != HPE_SUCCESS:
+                    err_msg = f"打开打印共享内存失败，错误代码 {error_code}: {get_error_name(error_code)}"
+                    self.stop(err_msg)
+
+                    return False, err_msg
+
+                self.target_connected = True
+                self._log(f"HS DLL shared memory opened, buffer size: {self.hs_port.get_buffer_size()} bytes")
+            except Exception as e:
+                err_msg = f"加载打印共享内存 DLL 失败: {str(e)}"
+                self.stop(err_msg)
+
+                return False, err_msg
 
         # 2. Attempt to start local listening service
         if self.listen_mode == "TCP/IP":
@@ -531,24 +611,36 @@ class Printer(object):
     def forward_worker(self):
         """Background thread for forwarding data to the target server"""
         while self.running:
+            chunk = None
             try:
                 # Use timeout and poison pill for graceful exit
                 chunk = self.forward_queue.get(block=True, timeout=1.0)
                 if chunk is None:
+                    self.forward_queue.task_done()
+
                     break
-                
+
+                with self.forward_state_lock:
+                    self.forward_active = True
+
                 if self.forward_mode == "TCP/IP" and self.target_socket:
                     self.target_socket.sendall(chunk)
                 elif self.forward_mode == "HS DLL":
-                    # DLL forwarding logic would go here
-                    pass
-                    
-                self.forward_queue.task_done()
+                    error = self._send_hs_chunk(chunk)
+                    if error:
+                        self.stop(error)
+
+                        break
             except queue.Empty:
                 continue
             except Exception as e:
                 if self.running:
                     self.stop(f"Data forwarding exception to target server: {str(e)}")
+            finally:
+                if chunk is not None:
+                    with self.forward_state_lock:
+                        self.forward_active = False
+                    self.forward_queue.task_done()
 
     def stop(self, reason=None):
         """Stop driver: Stop listening service and disconnect from target server.
@@ -558,37 +650,59 @@ class Printer(object):
         :raises: None
         :note:: Records error and triggers fatal error handling if reason is provided
         """
-        self.running = False
-        success = True
+        with self.stop_lock:
+            with self.forward_state_lock:
+                finish_hs_task = reason is None and not self.forward_active and self.forward_queue.empty()
 
-        # Send poison pill to wakeup and terminate forward_worker
-        try:
-            self.forward_queue.put(None)
-        except:
-            pass
+            self.running = False
+            success = True
 
-        if reason:
-            self._log_error(f"Abnormal stop: {reason}")
-            if self.fatal_error_cb:
-                self.fatal_error_cb(reason)
-        
-        if self.server_socket:
+            # Send poison pill to wakeup and terminate forward_worker
             try:
-                self.server_socket.close()
-                self.server_socket = None
-            except Exception as e:
-                self._log_error(f"Failed to close local server: {str(e)}")
-                success = False
-            
-        if self.target_socket:
-            try:
-                self.target_socket.close()
-                self.target_socket = None
-                self.target_connected = False
-                self._log("Disconnected from target server")
-            except Exception as e:
-                self._log_error(f"Failed to disconnect from target server: {str(e)}")
-                success = False
-        
-        self._log("Driver service stopped completely")
-        return success
+                self.forward_queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+            if reason:
+                self._log_error(f"Abnormal stop: {reason}")
+                if self.fatal_error_cb:
+                    self.fatal_error_cb(reason)
+
+            if self.server_socket:
+                try:
+                    self.server_socket.close()
+                    self.server_socket = None
+                except Exception as e:
+                    self._log_error(f"Failed to close local server: {str(e)}")
+                    success = False
+
+            if self.target_socket:
+                try:
+                    self.target_socket.close()
+                    self.target_socket = None
+                    self.target_connected = False
+                    self._log("Disconnected from target server")
+                except Exception as e:
+                    self._log_error(f"Failed to disconnect from target server: {str(e)}")
+                    success = False
+
+            if self.hs_port:
+                with self.hs_lock:
+                    if self.hs_task_started:
+                        error_code = self.hs_port.finish_task() if finish_hs_task else self.hs_port.stop_task()
+                        if error_code != HPE_SUCCESS:
+                            self._log_error(f"Failed to end HS DLL send task: {get_error_name(error_code)}")
+                            success = False
+                        self.hs_task_started = False
+
+                    error_code = self.hs_port.close()
+                    if error_code != HPE_SUCCESS:
+                        self._log_error(f"Failed to close HS DLL shared memory: {get_error_name(error_code)}")
+                        success = False
+                    self.hs_port = None
+                    self.hs_sent_task_size = 0
+                    self.target_connected = False
+
+            self._log("Driver service stopped completely")
+
+            return success

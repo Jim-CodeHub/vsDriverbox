@@ -1,0 +1,60 @@
+# Makes all PostBuild copy commands safe when the SDK path contains spaces.
+
+diff --git a/Code/KMemMapRipPrint/KMemMapRipPrint.vcxproj b/Code/KMemMapRipPrint/KMemMapRipPrint.vcxproj
+index fb1b3d4..4a073e9 100644
+--- a/Code/KMemMapRipPrint/KMemMapRipPrint.vcxproj
++++ b/Code/KMemMapRipPrint/KMemMapRipPrint.vcxproj
+@@ -75,8 +75,8 @@
+       <GenerateDebugInformation>true</GenerateDebugInformation>
+     </Link>
+     <PostBuildEvent>
+-      <Command>copy $(OutDir)\KMemMapRipPrint.lib ..\..\Output\lib\32\KMemMapRipPrintd.lib
+-copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Output\dll\32\Debug\$(TargetName)$(TargetExt)</Command>
++      <Command>copy /Y "$(OutDir)KMemMapRipPrint.lib" "..\..\Output\lib\32\KMemMapRipPrintd.lib"
++copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "..\..\Output\dll\32\Debug\$(TargetName)$(TargetExt)"</Command>
+     </PostBuildEvent>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+@@ -91,8 +91,8 @@ copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Output\dll\32\Debug\$(TargetName)$
+       <GenerateDebugInformation>true</GenerateDebugInformation>
+     </Link>
+     <PostBuildEvent>
+-      <Command>copy $(OutDir)\KMemMapRipPrint.lib ..\..\Output\lib\64\KMemMapRipPrintd.lib
+-copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Output\dll\64\Debug\$(TargetName)$(TargetExt)</Command>
++      <Command>copy /Y "$(OutDir)KMemMapRipPrint.lib" "..\..\Output\lib\64\KMemMapRipPrintd.lib"
++copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "..\..\Output\dll\64\Debug\$(TargetName)$(TargetExt)"</Command>
+     </PostBuildEvent>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+@@ -112,8 +112,8 @@ copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Output\dll\64\Debug\$(TargetName)$
+     </Link>
+     <PostBuildEvent />
+     <PostBuildEvent>
+-      <Command>copy $(OutDir)\KMemMapRipPrint.lib ..\..\Output\lib\32\KMemMapRipPrint.lib
+-copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Output\dll\32\Release\$(TargetName)$(TargetExt)</Command>
++      <Command>copy /Y "$(OutDir)KMemMapRipPrint.lib" "..\..\Output\lib\32\KMemMapRipPrint.lib"
++copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "..\..\Output\dll\32\Release\$(TargetName)$(TargetExt)"</Command>
+     </PostBuildEvent>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+@@ -132,9 +132,9 @@ copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Output\dll\32\Release\$(TargetName
+       <OptimizeReferences>true</OptimizeReferences>
+     </Link>
+     <PostBuildEvent>
+-      <Command>copy $(OutDir)\KMemMapRipPrint.lib ..\..\Output\lib\64\KMemMapRipPrint.lib
+-copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Output\dll\64\Release\$(TargetName)$(TargetExt)
+-copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Bin64\$(TargetName)$(TargetExt) </Command>
++      <Command>copy /Y "$(OutDir)KMemMapRipPrint.lib" "..\..\Output\lib\64\KMemMapRipPrint.lib"
++copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "..\..\Output\dll\64\Release\$(TargetName)$(TargetExt)"
++copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "..\..\Bin64\$(TargetName)$(TargetExt)"</Command>
+     </PostBuildEvent>
+   </ItemDefinitionGroup>
+   <ItemGroup>
+@@ -162,4 +162,4 @@ copy $(OutDir)$(TargetName)$(TargetExt) ..\..\Bin64\$(TargetName)$(TargetExt) </
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+   <ImportGroup Label="ExtensionTargets">
+   </ImportGroup>
+-</Project>
+\ No newline at end of file
++</Project>
+

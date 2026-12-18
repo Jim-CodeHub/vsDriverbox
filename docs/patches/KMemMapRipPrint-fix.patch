@@ -1,0 +1,337 @@
+# Source: Honson KMemMapRipPrint SDK supplied in CP936/GBK encoding.
+# Before applying this patch, convert the four affected source files to UTF-8 with BOM.
+# The project DLL was built from exactly this normalized and patched source with MSVC v145 x64 Release.
+
+diff --git a/Code/KMemMapRipPrint/RipPrintMemMap.h b/Code/KMemMapRipPrint/RipPrintMemMap.h
+index f951844..6a89775 100644
+--- a/Code/KMemMapRipPrint/RipPrintMemMap.h
++++ b/Code/KMemMapRipPrint/RipPrintMemMap.h
+@@ -109,6 +109,8 @@ public:
+ 
+ private:
+ 	int				_CalcShareMemSize();				//计算内存大小
++	bool			_CanReadData(int nReadSize);		//共享内存是否有足够数据可读，调用方必须持有互斥量
++	bool			_CanWriteData(int nWriteSize);		//共享内存是否有足够空间可写，调用方必须持有互斥量
+ 
+ 	void			_UpdateParam_BufferToData();		//更新位置(共享Buffer -> 结构体)
+ // 	void			_UpdateParam_DataToBuffer();		//更新位置(结构体 -> 共享Buffer)
+@@ -122,4 +124,4 @@ private:
+ 	LPVOID			m_pSharedBuffer;	//共享内存Buffer
+ 
+ 	BOOL			m_bOpened;			//是否已经打开内存映射，一个进程只打开一次
+-};
+\ No newline at end of file
++};
+
+diff --git a/Code/KMemMapRipPrint/RipPrintMemMap.cpp b/Code/KMemMapRipPrint/RipPrintMemMap.cpp
+index 550c16c..75bc223 100644
+--- a/Code/KMemMapRipPrint/RipPrintMemMap.cpp
++++ b/Code/KMemMapRipPrint/RipPrintMemMap.cpp
+@@ -16,7 +16,6 @@ CRipPrintMemMap::~CRipPrintMemMap()
+ {
+ 	if (m_hMutex)
+ 	{
+-		ReleaseMutex(m_hMutex);
+ 		CloseHandle(m_hMutex);
+ 		m_hMutex = nullptr;
+ 	}
+@@ -52,6 +51,7 @@ int	 CRipPrintMemMap::CreateMemMap(int nMapBufferSize)
+ 	m_hMutex = CreateMutex(NULL, FALSE, MEM_MAP_MUTEX_NAME);
+ 	if (nullptr == m_hMutex)
+ 	{
++		CloseHandle(m_hEventStartTask); m_hEventStartTask = nullptr;
+ 		return HPE_ERROR_CERATE_AUTO_PRINT_PORT;
+ 	}
+ 
+@@ -73,6 +73,7 @@ int	 CRipPrintMemMap::CreateMemMap(int nMapBufferSize)
+ 	{
+ 		int nLastError = GetLastError();
+ 		CloseHandle(m_hMutex); m_hMutex = nullptr;
++		CloseHandle(m_hEventStartTask); m_hEventStartTask = nullptr;
+ 		return HPE_ERROR_CERATE_AUTO_PRINT_PORT;
+ 	}
+ 
+@@ -90,6 +91,7 @@ int	 CRipPrintMemMap::CreateMemMap(int nMapBufferSize)
+ 		int nLastError = GetLastError();
+ 		CloseHandle(m_hMapFile); m_hMapFile = nullptr;
+ 		CloseHandle(m_hMutex); m_hMutex = nullptr;
++		CloseHandle(m_hEventStartTask); m_hEventStartTask = nullptr;
+ 		return HPE_ERROR_CERATE_AUTO_PRINT_PORT;
+ 	}
+ 
+@@ -126,6 +128,7 @@ int	 CRipPrintMemMap::OpenMemMap()
+ 	if (nullptr == m_hMutex)
+ 	{
+ 		int nErrorCode = GetLastError();
++		CloseHandle(m_hEventStartTask); m_hEventStartTask = nullptr;
+ 		return HPE_ERROR_OPEN_AUTO_PRINT_PORT;
+ 	}
+ 
+@@ -140,6 +143,7 @@ int	 CRipPrintMemMap::OpenMemMap()
+ 	{
+ 		int nErrorCode = GetLastError();
+ 		CloseHandle(m_hMutex); m_hMutex = nullptr;
++		CloseHandle(m_hEventStartTask); m_hEventStartTask = nullptr;
+ 		return HPE_ERROR_OPEN_AUTO_PRINT_PORT;
+ 	}
+ 
+@@ -156,6 +160,7 @@ int	 CRipPrintMemMap::OpenMemMap()
+ 	{
+ 		CloseHandle(m_hMapFile); m_hMapFile = nullptr;
+ 		CloseHandle(m_hMutex); m_hMutex = nullptr;
++		CloseHandle(m_hEventStartTask); m_hEventStartTask = nullptr;
+ 		return HPE_ERROR_OPEN_AUTO_PRINT_PORT;
+ 	}
+ 
+@@ -661,28 +666,41 @@ int  CRipPrintMemMap::IsFinishRecvRipTask_FromPrinter(bool& bFinished)
+ 
+ bool CRipPrintMemMap::IsCanReadData(int nReadSize)
+ {
++	if (!m_bOpened || !m_hMutex)
++	{
++		return false;
++	}
++
+ 	//进程互斥
+ 	WaitForSingleObject(m_hMutex, INFINITE);
+ 
+-	//_UpdateParam_BufferToData();
++	bool bCanRead = _CanReadData(nReadSize);
+ 
+ 	//释放互斥量
+ 	ReleaseMutex(m_hMutex);
+ 
+-	//写入位置(大) - 读取位置(小) >= nReadSize
+-	if ((*m_sSharedData.sParam.pnAllWritePos) > (*m_sSharedData.sParam.pnAllReadPos))
++	return bCanRead;
++}
++
++bool CRipPrintMemMap::_CanReadData(int nReadSize)
++{
++	if (nReadSize <= 0 || !m_sSharedData.sParam.pnAllWritePos || !m_sSharedData.sParam.pnAllReadPos)
+ 	{
+-		if ((*m_sSharedData.sParam.pnAllWritePos) - (*m_sSharedData.sParam.pnAllReadPos) >= nReadSize)
+-		{
+-			return true;
+-		}
++		return false;
+ 	}
+-	return false;
++
++	INT64 nDataSize = (*m_sSharedData.sParam.pnAllWritePos) - (*m_sSharedData.sParam.pnAllReadPos);
++
++	return nDataSize >= nReadSize && nDataSize <= m_sSharedData.nBufferSize;
+ }
+ 
+ int	 CRipPrintMemMap::GetCanReadDataSize()
+ {
+ 	int nCanReadSize = 0;
++	if (!m_bOpened || !m_hMutex)
++	{
++		return nCanReadSize;
++	}
+ 
+ 	//进程互斥
+ 	WaitForSingleObject(m_hMutex, INFINITE);
+@@ -690,7 +708,11 @@ int	 CRipPrintMemMap::GetCanReadDataSize()
+ 	//更新位置
+ 	//_UpdateParam_BufferToData();
+ 
+-	nCanReadSize = (*m_sSharedData.sParam.pnAllWritePos) - (*m_sSharedData.sParam.pnAllReadPos);
++	INT64 nDataSize = (*m_sSharedData.sParam.pnAllWritePos) - (*m_sSharedData.sParam.pnAllReadPos);
++	if (nDataSize > 0 && nDataSize <= m_sSharedData.nBufferSize)
++	{
++		nCanReadSize = (int)nDataSize;
++	}
+ 
+ 	//释放互斥量
+ 	ReleaseMutex(m_hMutex);
+@@ -700,16 +722,20 @@ int	 CRipPrintMemMap::GetCanReadDataSize()
+ 
+ int	 CRipPrintMemMap::ReadBuffData(unsigned char* pReadBuffer, int nReadSize)
+ {
+-	if (!IsCanReadData(nReadSize))
++	if (!m_bOpened || !m_hMutex)
+ 	{
+-		return HPE_ERROR_SHARE_MEMORY_NOT_DATA_READ;
++		return HPE_ERROR_SHARE_MEMORY_NOT_OPEN;
+ 	}
+ 
+ 	//进程互斥
+ 	WaitForSingleObject(m_hMutex, INFINITE);
+ 
+-	//更新位置
+-	//_UpdateParam_BufferToData();
++	if (!_CanReadData(nReadSize))
++	{
++		ReleaseMutex(m_hMutex);
++
++		return HPE_ERROR_SHARE_MEMORY_NOT_DATA_READ;
++	}
+ 
+ 	INT nOffset = (*m_sSharedData.sParam.pnShareBuffReadPos);
+ 
+@@ -742,83 +768,50 @@ int	 CRipPrintMemMap::ReadBuffData(unsigned char* pReadBuffer, int nReadSize)
+ 
+ bool CRipPrintMemMap::IsCanWriteData(int nWriteSize)
+ {
++	if (!m_bOpened || !m_hMutex)
++	{
++		return false;
++	}
++
+ 	//进程互斥
+-	//WaitForSingleObject(m_hMutex, INFINITE);
++	WaitForSingleObject(m_hMutex, INFINITE);
+ 
+-	//_UpdateParam_BufferToData();
++	bool bCanWrite = _CanWriteData(nWriteSize);
+ 
+ 	//释放互斥量
+-	//ReleaseMutex(m_hMutex);
++	ReleaseMutex(m_hMutex);
+ 
+-	int nWriteNums = (*m_sSharedData.sParam.pnAllWritePos) / m_sSharedData.nBufferSize;		//写入整个共享内存次数
+-	int nReadNums  = (*m_sSharedData.sParam.pnAllReadPos)  / m_sSharedData.nBufferSize;		//读取整体共享内存次数
++	return bCanWrite;
++}
+ 
+-	if ((*m_sSharedData.sParam.pnShareBuffReadPos) == (*m_sSharedData.sParam.pnShareBuffWritePos))
+-	{
+-		if (nWriteNums == nReadNums)
+-		{	
+-			//同一FIFO：写位置 == 读位置，则返回true, 所有数据被读取完
+-			return true;
+-		}
+-		else if (nWriteNums > nReadNums)
+-		{
+-			//不同一FIFO： 写位置 == 读位置，则返回false， 则是写入数据写满整个共享内存未被取走
+-			return false;
+-		}
+-		else
+-		{
+-			//不正常情况，不会出现
+-			return false;
+-		}
+-	}
+-	else if ((*m_sSharedData.sParam.pnShareBuffWritePos) > (*m_sSharedData.sParam.pnShareBuffReadPos))
+-	{
+-		if (nWriteNums == nReadNums)
+-		{
+-			if ((*m_sSharedData.sParam.pnShareBuffWritePos) - (*m_sSharedData.sParam.pnShareBuffReadPos) >= nWriteSize)
+-			{
+-				//同一FIFO: 写位置 - 读位置 = 可写空间 
+-				return true;
+-			}
+-			return false;
+-		}
+-		else
+-		{
+-			//如果写位置 >  读取位置， 不正常情况
+-			return false;
+-		}
+-	}
+-	else if ((*m_sSharedData.sParam.pnShareBuffWritePos) < (*m_sSharedData.sParam.pnShareBuffReadPos))
++bool CRipPrintMemMap::_CanWriteData(int nWriteSize)
++{
++	if (nWriteSize <= 0 || nWriteSize > m_sSharedData.nBufferSize || !m_sSharedData.sParam.pnAllWritePos || !m_sSharedData.sParam.pnAllReadPos)
+ 	{
+-		if (nWriteNums > nReadNums)
+-		{
+-			if ((*m_sSharedData.sParam.pnShareBuffWritePos) + m_sSharedData.nBufferSize - (*m_sSharedData.sParam.pnShareBuffReadPos) >= nWriteSize)
+-			{
+-				//不同FIFO: 写位置 + FIFO大小 - 读位置 = 可写空间 
+-				return true;
+-			}
+-			return false;
+-		}
+-		else
+-		{
+-			return false;		//如果写位置 < 读位置，不正常情况
+-		}
++		return false;
+ 	}
+-	return false;
++
++	INT64 nDataSize = (*m_sSharedData.sParam.pnAllWritePos) - (*m_sSharedData.sParam.pnAllReadPos);
++
++	return nDataSize >= 0 && nDataSize <= m_sSharedData.nBufferSize && nWriteSize <= m_sSharedData.nBufferSize - nDataSize;
+ }
+ 
+ int	 CRipPrintMemMap::WriteBufferData(unsigned char* pWriteBuffer, int nWriteSize)
+ {
+-	if (!IsCanWriteData(nWriteSize))
++	if (!m_bOpened || !m_hMutex)
+ 	{
+-		return HPE_ERROR_WRITE_MEMORY_NOT_ENOUGH;
++		return HPE_ERROR_SHARE_MEMORY_NOT_OPEN;
+ 	}
+ 
+ 	//进程互斥
+ 	WaitForSingleObject(m_hMutex, INFINITE);
+ 
+-	//更新位置
+-	//_UpdateParam_BufferToData();
++	if (!_CanWriteData(nWriteSize))
++	{
++		ReleaseMutex(m_hMutex);
++
++		return HPE_ERROR_WRITE_MEMORY_NOT_ENOUGH;
++	}
+ 
+ 	INT nOffset = (*m_sSharedData.sParam.pnShareBuffWritePos);
+ 
+@@ -851,6 +844,8 @@ int	 CRipPrintMemMap::WriteBufferData(unsigned char* pWriteBuffer, int nWriteSiz
+ 
+ int  CRipPrintMemMap::Exit()
+ {
++	m_bOpened = FALSE;
++
+ 	if (m_pSharedBuffer)
+ 	{
+ 		UnmapViewOfFile(m_pSharedBuffer);
+@@ -875,6 +870,8 @@ int  CRipPrintMemMap::Exit()
+ 		m_hEventStartTask = nullptr;
+ 	}
+ 
++	m_sSharedData = SSharedData();
++
+ 	return HPE_SUCEES;
+ }
+ 
+
+diff --git a/Code/KMemMapRipPrint/HsAutoPrintPort_Rip.cpp b/Code/KMemMapRipPrint/HsAutoPrintPort_Rip.cpp
+index 4e337fd..4dd183e 100644
+--- a/Code/KMemMapRipPrint/HsAutoPrintPort_Rip.cpp
++++ b/Code/KMemMapRipPrint/HsAutoPrintPort_Rip.cpp
+@@ -60,6 +60,8 @@ extern "C" HS_AUTO_PRINT_API int CloseAutoPrintPort_Rip()
+ 	}
+ 
+ 	int nRet = g_pAutoPrint_Rip->Exit();
++	delete g_pAutoPrint_Rip;
++	g_pAutoPrint_Rip = NULL;
+ 
+ 	return nRet;
+ }
+@@ -168,4 +170,4 @@ extern "C" HS_AUTO_PRINT_API long long GetMemMapAllWriteSize()
+ 	}
+ 
+ 	return g_pAutoPrint_Rip->GetMemMapAllWriteSize();
+-}
+\ No newline at end of file
++}
+
+diff --git a/Code/KMemMapRipPrint/HsAutoPrintPort_Print.cpp b/Code/KMemMapRipPrint/HsAutoPrintPort_Print.cpp
+index 1ead7d6..eafcb0f 100644
+--- a/Code/KMemMapRipPrint/HsAutoPrintPort_Print.cpp
++++ b/Code/KMemMapRipPrint/HsAutoPrintPort_Print.cpp
+@@ -33,6 +33,8 @@ extern "C" HS_AUTO_PRINT_API int CloseAutoPrintPort_Print()
+ 	}
+ 
+ 	int nRet = g_pAutoPrint_Print->Exit();
++	delete g_pAutoPrint_Print;
++	g_pAutoPrint_Print = NULL;
+ 
+ 	return nRet;
+ }
+

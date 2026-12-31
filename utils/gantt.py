@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import re
 import os
+import json
 from datetime import datetime
 import matplotlib
 # Force PDF backend to avoid import errors in some environments
@@ -35,19 +36,36 @@ def parse_log_line(line):
         return timestamp, level, message
     return None
 
+
+def parse_printer_trace(message):
+    prefix = "Printer: PrinterTrace "
+    if not message.startswith(prefix):
+        return None
+    try:
+        record = json.loads(message[len(prefix):])
+        record["timestamp"] = datetime.fromisoformat(record["at"]).replace(tzinfo=None)
+        return record
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
 def generate_gantt_from_log(log_path):
-    # 轨道定义：简化为两个核心轨道
+    # 轨道定义：相机 + PrinterTrace 细分轨道
     TRACK_NAMES = [
-        "Camera Process (Start -> End)",
-        "Printer Process (Accept -> Close)"
+        'Camera Process (Start -> End)',
+        'Printer TCP Input (Accept -> Close)',
+        'Hot Folder Input (Fill -> Ready)',
+        'Forward Queue (Enqueue -> Dequeue)',
+        'Printer Output (Send -> Accepted)'
     ]
-    
+
     # 自动确定 PDF 保存路径 (与日志文件同目录)
     pdf_path = os.path.splitext(log_path)[0] + "_gantt.pdf"
     cam_starts = {} # {idx: ts}
     
     # Printer 状态跟踪: {addr: {'start': ts, 'pkt_id': str}}
     printer_pending = {} 
+    printer_trace_chunks = {}
     
     nodes = [] 
 
@@ -57,6 +75,51 @@ def generate_gantt_from_log(log_path):
                 parsed = parse_log_line(line)
                 if not parsed: continue
                 ts, level, msg = parsed
+                
+                trace = parse_printer_trace(msg)
+                if trace:
+                    job = trace.get('job')
+                    chunk = trace.get('chunk')
+                    if job is None or chunk is None:
+                        continue
+
+                    key = (job, chunk)
+                    info = printer_trace_chunks.setdefault(key, {})
+                    event = trace.get('event')
+                    trace_ts = trace['timestamp']
+                    label = f"Job #{job}/Chunk #{chunk}"
+                    color_key = f"job_{job}"
+                    if event == 'CHUNK_FILL_START':
+                        info['input_start'] = trace_ts
+                    elif event == 'CHUNK_READY':
+                        input_start = info.pop('input_start', None)
+                        if input_start is not None:
+                            nodes.append({
+                                'track': 2, 'id': label,
+                                's': input_start, 'e': trace_ts,
+                                'color_key': color_key
+                            })
+                    elif event == 'QUEUE_PUT_END':
+                        info['queue_start'] = trace_ts
+                    elif event == 'CHUNK_DEQUEUED':
+                        queue_start = info.pop('queue_start', None)
+                        if queue_start is not None:
+                            nodes.append({
+                                'track': 3, 'id': label,
+                                's': queue_start, 'e': trace_ts,
+                                'color_key': color_key
+                            })
+                    elif event in ('DLL_SEND_BEGIN', 'TARGET_SEND_BEGIN'):
+                        info.setdefault('output_start', trace_ts)
+                    elif event == 'CHUNK_ACCEPTED':
+                        output_start = info.pop('output_start', None)
+                        if output_start is not None:
+                            nodes.append({
+                                'track': 4, 'id': label,
+                                's': output_start, 'e': trace_ts,
+                                'color_key': color_key
+                            })
+                    continue
                 
                 # --- Camera Logic: ID = [N] + 1 ---
                 if "Camera frame started" in msg:
@@ -102,8 +165,8 @@ def generate_gantt_from_log(log_path):
             show_msg("解析结果", "未发现符合条件的成组事件（需包含完整的起止流程）", type='warning')
             return
 
-        # 增加处理的数据组数，从 30 增加到 100，以便观察更长周期的系统表现
-        nodes = nodes[:100]
+        # 增加处理的数据组数，从 100 增加到 300，以便观察更长周期的系统表现
+        nodes = nodes[:300]
         start_time = min(n['s'] for n in nodes)
         
         # 计算相对时间和耗时
@@ -121,9 +184,8 @@ def generate_gantt_from_log(log_path):
         COLORS = ['#d35400', '#2980b9', '#27ae60', '#8e44ad', '#f39c12', '#c0392b', '#16a085']
         color_map = {}
         
-        # 定义轨道纵向坐标，拉大间距 (从之前的 0, 1 变为 0, 3)
-        # 这样即使有上下错位的标签，也不会跑到邻近轨道的区域
-        TRACK_Y = [0, 3] 
+        # 按轨道数量动态计算纵向坐标，间距 3
+        TRACK_Y = [index * 3 for index in range(len(TRACK_NAMES))]
         
         # 绘制背景轨道线
         for y in TRACK_Y:

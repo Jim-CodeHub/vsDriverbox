@@ -7,6 +7,10 @@
   #define AppVersion "1.0.0"
 #endif
 
+#ifndef AppSourceDir
+  #define AppSourceDir "dist\vsDriverBox"
+#endif
+
 [Setup]
 AppId={{D3B3A5E1-7B8C-4F9D-A5B2-C1D2E3F4G5H6}
 AppName=Vision Driver Box
@@ -14,8 +18,8 @@ AppVersion={#AppVersion}
 AppPublisher=Jim
 DefaultDirName={commonpf}\VisionDriverBox
 DefaultGroupName=Vision Driver Box
-OutputDir=installer_output
-OutputBaseFilename=vsDriverBox_Setup
+OutputDir=setup_exe
+OutputBaseFilename=vsDriverBox_Setup_{#AppVersion}
 Compression=lzma
 SolidCompression=yes
 PrivilegesRequired=admin
@@ -30,9 +34,11 @@ Name: "startup"; Description: "开机自动启动"; GroupDescription: "启动选
 
 [Files]
 ; Source from the 'dist' folder created by PyInstaller
-Source: "dist\vsDriverBox\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppSourceDir}\*"; DestDir: "{app}"; Excludes: "\log\*,\src\.syscfg,\_internal\calib\*,\calib\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Keep both existing site files. Do not install a single default into a partial pair.
+Source: "{#AppSourceDir}\_internal\calib\*.yaml"; DestDir: "{app}\_internal\calib"; Flags: ignoreversion onlyifdoesntexist uninsneveruninstall; Check: InstallDefaultPair
 ; Protect configuration file from being overwritten during upgrade
-Source: "src\.syscfg"; DestDir: "{app}\src"; Flags: ignoreversion onlyifdoesntexist
+Source: "src\.syscfg"; DestDir: "{app}\src"; Flags: ignoreversion onlyifdoesntexist uninsneveruninstall
 
 [Icons]
 Name: "{group}\Vision Driver Box"; Filename: "{app}\vsDriverBox.exe"; AppUserModelID: "vsDriverBox.v1"
@@ -44,3 +50,19 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\vsDriverBox.exe"; Description: "{cm:LaunchProgram,Vision Driver Box}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+var
+  NeedDefaults: Boolean;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    NeedDefaults := not FileExists(ExpandConstant('{app}\_internal\calib\4_final_calib.yaml'))
+                and not FileExists(ExpandConstant('{app}\_internal\calib\5_final_calib.yaml'));
+end;
+
+function InstallDefaultPair: Boolean;
+begin
+  Result := NeedDefaults;
+end;

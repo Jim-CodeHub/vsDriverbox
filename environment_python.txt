@@ -1,0 +1,2 @@
+3.10.20 | packaged by Anaconda, Inc. | (main, Jun 11 2026, 15:13:20) [MSC v.1942 64 bit (AMD64)]
+D:\miniconda\envs\digitalpainter\python.exe

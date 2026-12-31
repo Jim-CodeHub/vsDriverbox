@@ -11,17 +11,77 @@
 import os, sys
 import time
 import threading
-import pystray
+import multiprocessing
 import ctypes
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from PIL import Image
-from ui.config.config import ConfigUI
-from ui.config.cfgcxt import config_context
-from drivers.camera.Camera import Camera
+import numpy as np
+from ui.config.cfgcxt import config_context, manual_canvas_start, parse_stitch_offset_px
+from stitch_stream_final import MachineGeometry
+from drivers.camera.Camera import Camera, is_new_calibration
+from drivers.camera import StreamStitch
 from drivers.Printer import Printer
 from utils.utils import logger, get_resource_path
-from utils.gantt import generate_gantt_from_log
+from utils.mp_helper import ProcessProxy
+from utils.i18n import translator
+
+# Global multiprocessing objects for the Qt viewer
+qt_viewer_process = None
+image_queue = None
+manager = None
+
+def start_qt_viewer_process():
+    global qt_viewer_process, image_queue, manager
+    if qt_viewer_process is None or not qt_viewer_process.is_alive():
+        logger.info("Starting Real-time Qt Viewer process...")
+        # Use a multiprocessing.Manager to create a Queue proxy that is safe to share
+        if manager is None:
+            manager = multiprocessing.Manager()
+            logger.info(f"Realtime multiprocessing.Manager created: {manager}")
+
+        image_queue = manager.Queue()
+        logger.info(f"Realtime display queue created: {image_queue}")
+
+        from ui.realtime_display.RealtimeDisplayQt import run_viewer as run_qt_viewer
+        qt_viewer_process = multiprocessing.Process(target=run_qt_viewer, args=(image_queue,))
+        qt_viewer_process.start()
+        logger.info(f"Real-time Qt Viewer process started with PID: {qt_viewer_process.pid}")
+    else:
+        logger.warning("Real-time Qt Viewer process is already running.")
+
+def stop_qt_viewer_process():
+    global qt_viewer_process, image_queue, manager
+    if qt_viewer_process and qt_viewer_process.is_alive():
+        logger.info("Stopping Real-time Qt Viewer process...")
+        if image_queue is not None:
+            try:
+                image_queue.put(None) # Send sentinel to gracefully shut down the receiver thread
+            except Exception:
+                logger.warning("Failed to put sentinel into image_queue")
+
+        qt_viewer_process.join(timeout=5) # Give it some time to shut down
+        if qt_viewer_process.is_alive():
+            logger.warning("Real-time Qt Viewer process did not terminate gracefully, forcing termination.")
+            qt_viewer_process.terminate()
+        qt_viewer_process = None
+
+        # Shutdown the manager and clear the proxy queue
+        if manager is not None:
+            try:
+                manager.shutdown()
+                logger.info("Realtime multiprocessing.Manager shutdown")
+            except Exception:
+                logger.warning("Failed to shutdown multiprocessing.Manager")
+            manager = None
+
+        image_queue = None
+        logger.info("Real-time Qt Viewer process stopped.")
+    else:
+        logger.info("Real-time Qt Viewer process is not running.")
+
+# Global constants
+APP_VERSION = os.environ.get("BOX_APP_VERSION", "1.2.1_R3_20261229_FAST1PASS")
 
 # Global states
 is_started = False
@@ -101,7 +161,7 @@ def handle_runtime_error():
         logger.error(f"Runtime error detected: {msg}")
         stop_system()
         icon_instance.icon = ICONS['offline']
-        icon_instance.notify(f"运行异常中断: {msg}", title="系统错误")
+        icon_instance.notify(f"{translator.t('notifications.error_title')}: {msg}", title=translator.t('notifications.error_title'))
         icon_instance.update_menu()
 
 def icon_animation_thread():
@@ -133,24 +193,64 @@ def icon_animation_thread():
                 was_running = False
             time.sleep(0.2)
 
-def create_camera_instance(fatal_error_cb=None, status_cb=None):
-    """Helper to create a Camera instance with current config."""
+def create_camera_instance(fatal_error_cb=None, status_cb=None, is_capture=False):
+    """Helper to create a Camera instance wrapped in a ProcessProxy."""
     config = config_context.config
-    return Camera(
+    logger.info(f"Passing image_queue to Camera: {image_queue}")
+    # Raw capture precedes calibration. Do not validate printing parameters or
+    # construct its extraction engine just to save sensor frames and MSP JSON.
+    # Beta 22+ 生产实时链路统一走新版双向标定与流式配准裁条，反扫首帧偏移自动计算。
+    stream_realtime = (not is_capture)
+    calib_file = config.get('calib_file', r"calib\4_final_calib.yaml")
+    calib_file_false = config.get('calib_file_false') or None
+    if stream_realtime:
+        calib_file, calib_file_false, machine_constants = StreamStitch.validate_calibration_pair(
+            calib_file, calib_file_false)
+        geometry = MachineGeometry.from_yaml_constants(machine_constants)
+        logger.info(
+            "Validated bidirectional calibration pair: %s / %s "
+            "(feed_step_units_per_calibrated_px=%.7f, scan_msp_units_per_calibrated_px=%.7f)" % (
+                os.path.basename(calib_file), os.path.basename(calib_file_false),
+                geometry.feed_step_units_per_calibrated_px, geometry.scan_msp_units_per_calibrated_px))
+    auto_scan_crop = str(config.get('canvas_start_auto', False)).strip().lower() in ('1', 'true', 'yes', 'on')
+    scan_crop_start_px = None if auto_scan_crop else manual_canvas_start(config.get('canvas_start_pos'))
+    reverse_start_scan_offset_px = os.environ.get('BOX_FORCE_X_INVERT', '').strip() or None
+    try:
+        reverse_scan_bias_px = parse_stitch_offset_px(config.get('img_stitch_offset', ''))
+    except ValueError as exc:
+        logger.warning(f"Ignoring invalid img_stitch_offset={config.get('img_stitch_offset')!r}: {exc}")
+        reverse_scan_bias_px = None
+    return ProcessProxy(
+        Camera,
+        capture_mode=is_capture,
         cam_buffer_count=config.get('cam_buffer_count', 10),
         data_recv_addr=config.get('data_recv_addr', "127.0.0.1"),
         data_recv_port=config.get('data_recv_port', 9120),
         capture_img_len=config.get('capture_img_len', 100.0),
+        capture_img_height=config.get('capture_img_height', 2048),
         capture_save_dir=config.get('capture_save_dir', r"D:\vsDriverbox\cap"),
         rip_send_dir=config.get('rip_send_dir', r"D:\vsDriverbox\rip"),
+        cap_line_timeout=config.get('cap_line_timeout', 5000),
+        cap_frame_timeout=config.get('cap_frame_timeout', 0),
         dpi=config.get('dpi', 300),
         stitch_left_ref=config.get('stitch_left_ref', 2461790),
         stitch_right_ref=config.get('stitch_right_ref', 29057700),
-        img_stitch_offset=config.get('img_stitch_offset', 629),
-        canvas_start_pos=config.get('canvas_start_pos', 7906),
+        img_stitch_offset=reverse_start_scan_offset_px,
+        reverse_scan_bias_px=reverse_scan_bias_px,
+        canvas_start_pos=scan_crop_start_px,
         canvas_end_pos=config.get('canvas_end_pos', 21259),
         overlap_offset_pix=config.get('overlap_offset_pix', 500),
-        calib_file=config.get('calib_file', r"D:\vsDriverbox\calib.yaml"),
+        stitch_timeout=config.get('stitch_timeout', 60),
+        calib_file=calib_file,
+        calib_file_false=calib_file_false,
+        cal_sel='new',
+        # .syscfg stores most values as strings, so a bare bool() would turn
+        # the string "false" into True
+        seam_refine=True,
+        # 实时转发路径的配准裁条引擎；配置键沿用 stream_realtime 兼容旧现场配置
+        stream_realtime=stream_realtime,
+        stream_seam_inset=(None if is_capture else
+                          (lambda v: int(v) if str(v).strip() else None)(config.get('stream_seam_inset', ''))),
         board_comm_addr=config.get('board_comm_addr', "192.168.1.99"),
         board_comm_port=config.get('board_comm_port', 502),
         board_comm_timeout=config.get('board_comm_timeout', 3000),
@@ -158,9 +258,15 @@ def create_camera_instance(fatal_error_cb=None, status_cb=None):
         light_serial_port=config.get('light_serial_port', 'COM3'),
         light_baudrate=config.get('light_baudrate', 19200),
         light_comm_timeout=config.get('light_comm_timeout', 1000),
+        light_brightness=config.get('light_brightness', 100),
+        light_use_enabled=config.get('light_use_enabled', True),
+        log_img_mode=config.get('log_img_mode', False),
+        log_img_dir=config.get('log_img_dir', r"D:\vsDriverbox\log\img"),
+        realtime_display_enabled=config.get('realtime_display_enabled', False),
         log_cb=logger.info,
         fatal_error_cb=fatal_error_cb,
-        status_cb=status_cb
+        status_cb=status_cb,
+        image_queue = image_queue 
     )
 
 def start_system(is_capture=False):
@@ -168,26 +274,44 @@ def start_system(is_capture=False):
     global camera_instance, printer_instance
     try:
         config = config_context.config
+        
+        # Ensure a new log file is created for each system start
+        logger.sync_config(config, force=True)
+        
         logger.info(f"Starting system (Capture Mode: {is_capture}) with current configuration...")
 
-        # 1. Instantiate Camera
+        # 1. Start Real-time Qt Viewer if enabled before camera creation
+        if config.get('realtime_display_enabled', False):
+            start_qt_viewer_process()
+
+        # 2. Instantiate Camera
         try:
             camera_instance = create_camera_instance(
                 fatal_error_cb=on_fatal_error,
-                status_cb=on_camera_status_change
+                status_cb=on_camera_status_change,
+                is_capture=is_capture
             )
         except Exception as e:
             logger.error(f"Failed to create camera instance: {e}")
+            if config.get('realtime_display_enabled', False):
+                stop_qt_viewer_process()
             return False, f"相机驱动初始化失败: {str(e)}"
 
-        # 2. Instantiate Printer
-        printer_instance = Printer(
+        # 3. Instantiate Printer
+        printer_instance = ProcessProxy(
+            Printer,
+            listen_mode=config.get('listen_mode', "TCP/IP"),
             listen_ip=config.get('data_listen_addr', "127.0.0.1"),
             listen_port=config.get('data_listen_port', 9111),
+            listen_dir=config.get('data_listen_dir', ""),
+            poll_interval=config.get('hot_poll_interval', 100),
+            forward_mode=config.get('forward_mode', "TCP/IP"),
             target_ip=config.get('forward_target_addr', "127.0.0.1"),
             target_port=config.get('forward_target_port', 9100),
             print_length=config.get('print_length', 100000),
-            buffer_size=config.get('buffer_size', 10240),
+            buffer_size=config.get('buffer_size', 10240), 
+            target_delay=config.get('forward_target_delay', 500),
+            target_timeout=config.get('forward_target_timeout', 5),
             log_cb=logger.info,
             fatal_error_cb=on_fatal_error
         )
@@ -197,13 +321,21 @@ def start_system(is_capture=False):
             camera_instance.set_capMode(True)
 
         # 4. Start drivers
+        if is_capture:
+            # White TIFFs drive scanning through RIP/PRN. Start that relay first
+            # so its hot-folder cleanup cannot remove the newly generated PRNs.
+            success, err = printer_instance.start()
+            if not success:
+                raise Exception(err)
+
         success, err = camera_instance.start()
         if not success:
             raise Exception(err)
         
-        success, err = printer_instance.start()
-        if not success:
-            raise Exception(err)
+        if not is_capture:
+            success, err = printer_instance.start()
+            if not success:
+                raise Exception(err)
 
         return True, None
     except Exception as e:
@@ -230,6 +362,7 @@ def stop_system():
     except Exception as e:
         logger.error(f"Error during system stop: {e}")
     finally:
+        stop_qt_viewer_process() # Ensure Qt viewer process is stopped
         camera_instance = None
         printer_instance = None
         is_started = False
@@ -251,16 +384,16 @@ def on_toggle_start_stop(icon, item):
             is_cap_mode = False
             icon.icon = ICONS['standby']
             logger.info("System started successfully")
-            icon.notify("系统已成功启动", title="Vision Driver Box")
+            icon.notify(translator.t('notifications.system_started'), title=translator.t('notifications.app_title'))
         else:
             logger.error(f"Startup failed: {error_msg}")
-            icon.notify(f"启动失败: {error_msg}", title="错误")
+            icon.notify(f"{translator.t('notifications.startup_failed')}: {error_msg}", title=translator.t('notifications.error_title'))
             icon.icon = ICONS['offline']
     else:
         stop_system()
         icon.icon = ICONS['offline']
         logger.info("System stopped and resources released")
-        icon.notify("系统已停止并释放资源", title="Vision Driver Box")
+        icon.notify(translator.t('notifications.system_stopped'), title=translator.t('notifications.app_title'))
     
     icon.update_menu()
 
@@ -275,31 +408,68 @@ def on_capture_image(icon, item):
             is_started = False # Mutual exclusion: not "started" in the normal sense
             icon.icon = ICONS['capMode']
             logger.info("Capture image mode entered successfully")
-            icon.notify("采集图像模式已启动", title="Vision Driver Box")
+            icon.notify(translator.t('notifications.capture_started'), title=translator.t('notifications.app_title'))
         else:
             logger.error(f"Capture startup failed: {error_msg}")
-            icon.notify(f"采集启动失败: {error_msg}", title="错误")
+            icon.notify(f"{translator.t('notifications.capture_failed')}: {error_msg}", title=translator.t('notifications.error_title'))
             icon.icon = ICONS['offline']
     else:
         # Stop capture mode (same as stop_system)
         stop_system()
         icon.icon = ICONS['offline']
         logger.info("Capture mode stopped and resources released")
-        icon.notify("采集已停止并释放资源", title="Vision Driver Box")
+        icon.notify(translator.t('notifications.capture_stopped'), title=translator.t('notifications.app_title'))
     
     icon.update_menu()
+
+def create_tray_menu():
+    """Create tray menu with current language"""
+    import pystray
+    # Create language submenu
+    language_menu_items = []
+    for lang_code, lang_name in translator.LANGUAGES.items():
+        language_menu_items.append(
+            pystray.MenuItem(
+                lang_name,
+                create_language_handler(lang_code),
+                checked=is_language_checked(lang_code)
+            )
+        )
+    
+    return pystray.Menu(
+        pystray.MenuItem(get_start_stop_text, on_toggle_start_stop, enabled=is_start_stop_enabled),
+        pystray.MenuItem(get_capture_text, on_capture_image, enabled=is_capture_enabled),
+        pystray.MenuItem(translator.t('tray_menu.image_stitch'), on_image_stitch),
+        pystray.MenuItem(translator.t('tray_menu.settings'), on_config),
+        pystray.MenuItem(translator.t('tray_menu.tools'), pystray.Menu(
+            pystray.MenuItem(translator.t('tray_menu.generate_gantt'), on_generate_gantt)
+        ), enabled=is_tools_enabled),
+        pystray.MenuItem(translator.t('tray_menu.language'), pystray.Menu(*language_menu_items)),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(translator.t('tray_menu.exit'), on_exit)
+    )
+
+def on_change_language(lang_code):
+    """Handle language change"""
+    translator.set_language(lang_code)
+    config_context.config["language"] = lang_code
+    config_context.save(config_context.config)
+    global icon_instance
+    if icon_instance:
+        # Recreate the menu with new language
+        icon_instance.menu = create_tray_menu()
+        icon_instance.update_menu()
 
 def on_image_stitch(icon, item):
     """Handles offline image stitching from a directory of JSON and images in a separate thread."""
     def run_stitch():
-        global camera_instance
         try:
             # 1. Ask for directory (Must be in main thread or handle carefully with tk)
             # Actually, pystray callbacks are often already in a separate thread.
             # But let's use a temporary root.
             root = tk.Tk()
             root.withdraw()
-            path = filedialog.askdirectory(parent=root, title="选择拼接目录")
+            path = filedialog.askdirectory(parent=root, title=translator.t('config_ui.stitch_select_dir'))
             
             if not path:
                 root.destroy()
@@ -308,38 +478,80 @@ def on_image_stitch(icon, item):
             # 2. Check for JSON file
             json_files = [f for f in os.listdir(path) if f.endswith('.json')]
             if not json_files:
-                messagebox.showwarning("路径选择错误", "所选目录中没有找到JSON配置文件", parent=root)
+                messagebox.showwarning(translator.t('config_ui.warning'), translator.t('config_ui.stitch_path_error'), parent=root)
                 root.destroy()
                 return
 
-            # 3. Call stitch_from_json
+            # 3. Run offline stitching using the EXACT same online engine (RealtimeBandExtractor)
+            #    so offline output matches live print bands 1:1 (Direct1Pass CPU or Tier3 GPU).
+            #    Set BOX_OFFLINE_LEGACY_FULL=1 only for diagnostic rollback to old full-frame v1+v2.
             update_activity_status('tool', True)
             try:
-                temp_instance = False
-                cam = camera_instance
-                if cam is None:
-                    cam = create_camera_instance(
-                        fatal_error_cb=on_fatal_error,
-                        status_cb=on_camera_status_change
-                    )
-                    temp_instance = True
-                
-                # Determine target JSON
-                target_json = "LocalImageInfos.json"
-                if target_json not in json_files:
-                    target_json = json_files[0]
-                    
-                logger.info(f"Starting image stitching from {path} using {target_json}")
-                stitched_img_np = cam.stitch_from_json(path, target_json)
-                
-                if stitched_img_np is not None:
-                    # Save the result
-                    save_path = os.path.join(path, "stitched_result.tif")
-                    Image.fromarray(stitched_img_np).save(save_path)
-                    messagebox.showinfo("拼接成功", f"图像拼接完成，已保存至：\n{save_path}", parent=root)
-                    logger.info(f"Image stitching completed and saved to {save_path}")
+                cfg = config_context.config
+                true_yaml = cfg.get('calib_file') or ''
+                false_yaml = cfg.get('calib_file_false') or ''
+                if not true_yaml or not false_yaml:
+                    raise RuntimeError("calib_file / calib_file_false not configured "
+                                       "(the stitcher needs BOTH directions)")
+
+                if os.environ.get('BOX_OFFLINE_LEGACY_FULL', '0').strip() == '1':
+                    logger.info(f"Starting legacy full-frame offline stitching from {path} "
+                                f"(true={true_yaml}, false={false_yaml})")
+                    result = StreamStitch.run_stream_stitch(
+                        data_dir=path,
+                        true_yaml=true_yaml,
+                        false_yaml=false_yaml,
+                        output_dir=os.path.join(path, "stitch_stream"),
+                        workers=int(cfg.get('stream_workers', StreamStitch.DEFAULT_WORKERS)),
+                        seam_inset=int(cfg.get('stream_seam_inset', StreamStitch.DEFAULT_SEAM_INSET)),
+                        parallax=str(cfg.get('stream_parallax', True)).strip().lower() in ('1', 'true', 'yes', 'on'),
+                        fast=str(cfg.get('stream_fast', True)).strip().lower() in ('1', 'true', 'yes', 'on'),
+                        no_diag=str(cfg.get('stream_no_diag', True)).strip().lower() in ('1', 'true', 'yes', 'on'),
+                        gpu_warp=str(cfg.get('stream_gpu_warp', False)).strip().lower() in ('1', 'true', 'yes', 'on'),
+                        log_cb=lambda m: logger.info(f"Stitch: {m}"))
                 else:
-                    messagebox.showwarning("拼接失败", "拼接返回结果为空，请检查数据完整性", parent=root)
+                    auto_scan_crop = str(cfg.get('canvas_start_auto', False)).strip().lower() in ('1', 'true', 'yes', 'on')
+                    scan_crop_start_px = None if auto_scan_crop else manual_canvas_start(cfg.get('canvas_start_pos'))
+                    reverse_start_scan_offset_px = os.environ.get('BOX_FORCE_X_INVERT', '').strip() or None
+                    try:
+                        reverse_scan_bias_px = parse_stitch_offset_px(cfg.get('img_stitch_offset', ''))
+                    except ValueError as exc:
+                        logger.warning(f"Offline stitch ignoring invalid img_stitch_offset={cfg.get('img_stitch_offset')!r}: {exc}")
+                        reverse_scan_bias_px = None
+                    seam_inset_val = (lambda v: int(v) if str(v).strip() else StreamStitch.DEFAULT_SEAM_INSET)(
+                        cfg.get('stream_seam_inset', ''))
+                    logger.info(
+                        f"Starting unified offline stitching (same engine as online) from {path} "
+                        f"(true={true_yaml}, false={false_yaml}, start={scan_crop_start_px}, "
+                        f"width={cfg.get('canvas_end_pos', 21259)}, offset={reverse_scan_bias_px})")
+                    result = StreamStitch.run_offline_realtime_stitch(
+                        data_dir=path,
+                        true_yaml=true_yaml,
+                        false_yaml=false_yaml,
+                        canvas_start=scan_crop_start_px,
+                        canvas_width=int(cfg.get('canvas_end_pos', 21259)),
+                        hold_pix=int(cfg.get('overlap_offset_pix', 500)),
+                        x_base_L=int(cfg.get('stitch_left_ref', 2461790)),
+                        x_base_R=int(cfg.get('stitch_right_ref', 29057700)),
+                        x_invert=reverse_start_scan_offset_px,
+                        reverse_scan_bias_px=reverse_scan_bias_px,
+                        seam_inset=seam_inset_val,
+                        log_cb=lambda m: logger.info(f"Stitch: {m}"))
+
+                stitched_img_np = result['canvas']
+                if isinstance(stitched_img_np, np.ndarray):
+                    save_path = os.path.join(path, "stitched_result.tif")
+                    dpi_val = int(cfg.get('dpi', 300))
+                    Image.fromarray(stitched_img_np).save(save_path, dpi=(dpi_val, dpi_val),
+                                                         compression="tiff_lzw")
+                    logger.info(f"Offline stitching completed: {save_path} "
+                                f"(engine={result.get('engine', 'legacy_full')}, "
+                                f"shape={stitched_img_np.shape}, "
+                                f"steady_med_ms={result.get('steady_med_ms')}, "
+                                f"elapsed_s={result.get('elapsed_s')})")
+                    messagebox.showinfo(translator.t('config_ui.stitch_success'), f"{translator.t('config_ui.stitch_success')}：\n{save_path}", parent=root)
+                else:
+                    messagebox.showwarning(translator.t('config_ui.stitch_failed'), translator.t('config_ui.stitch_result_empty'), parent=root)
             finally:
                 update_activity_status('tool', False)
                 root.destroy()
@@ -349,7 +561,7 @@ def on_image_stitch(icon, item):
             # Use a new root for the error box if the previous one is gone
             err_root = tk.Tk()
             err_root.withdraw()
-            messagebox.showerror("拼接失败", f"执行拼接时发生错误：\n{str(e)}", parent=err_root)
+            messagebox.showerror(translator.t('config_ui.stitch_failed'), f"{translator.t('config_ui.stitch_failed')}：\n{str(e)}", parent=err_root)
             err_root.destroy()
 
     threading.Thread(target=run_stitch, daemon=True).start()
@@ -359,6 +571,7 @@ def on_config(icon, item):
     def run_config():
         try:
             # ConfigUI creates its own tk.Tk() if root is None
+            from ui.config.config import ConfigUI
             ui = ConfigUI()
             ui.show()
         except Exception as e:
@@ -381,7 +594,7 @@ def on_generate_gantt(icon, item):
             
             file_path = filedialog.askopenfilename(
                 parent=root,
-                title="选择日志文件生成甘特图",
+                title=translator.t('config_ui.gantt_select_file'),
                 initialdir=default_dir,
                 filetypes=[("Log files", "*.log"), ("All files", "*.*")]
             )
@@ -392,6 +605,7 @@ def on_generate_gantt(icon, item):
 
             # 3. Call generation utility
             logger.info(f"Generating Gantt PDF from: {file_path}")
+            from utils.gantt import generate_gantt_from_log
             pdf_output = generate_gantt_from_log(file_path)
             
             # 4. Notify user of success
@@ -399,7 +613,7 @@ def on_generate_gantt(icon, item):
                 logger.info(f"Gantt PDF saved successfully: {pdf_output}")
                 # Open the directory to show the file
                 os.startfile(os.path.dirname(pdf_output))
-                messagebox.showinfo("生成成功", f"甘特图已保存为 PDF：\n{pdf_output}\n\n已自动为你打开目录。", parent=root)
+                messagebox.showinfo(translator.t('config_ui.gantt_success'), f"{translator.t('config_ui.gantt_success')}：\n{pdf_output}\n\n{translator.t('config_ui.gantt_dir_open')}", parent=root)
             
             root.destroy()
             
@@ -408,7 +622,7 @@ def on_generate_gantt(icon, item):
             # Use a temporary root for error message if needed
             err_root = tk.Tk()
             err_root.withdraw()
-            messagebox.showerror("错误", f"无法生成甘特图：\n{str(e)}", parent=err_root)
+            messagebox.showerror(translator.t('config_ui.gantt_failed'), f"{translator.t('config_ui.gantt_failed')}：\n{str(e)}", parent=err_root)
             err_root.destroy()
         finally:
             update_activity_status('tool', False)
@@ -421,10 +635,10 @@ def on_exit(icon, item):
     icon.stop()
 
 def get_start_stop_text(item):
-    return "一键停止" if is_started else "一键启动"
+    return translator.t('tray_menu.stop') if is_started else translator.t('tray_menu.start_stop')
 
 def get_capture_text(item):
-    return "采集停止" if is_cap_mode else "采集图像"
+    return translator.t('tray_menu.capture_stop') if is_cap_mode else translator.t('tray_menu.capture')
 
 def is_capture_enabled(item):
     # Disabled if normal start is active
@@ -438,26 +652,28 @@ def is_tools_enabled(item):
     # Disabled if system is started
     return not is_started
 
+def is_language_checked(lang_code):
+    def checked(item):
+        return translator.get_language() == lang_code
+    return checked
+
+def create_language_handler(lang_code):
+    def handler(icon, item):
+        on_change_language(lang_code)
+    return handler
+
 def setup_tray():
+    import pystray
     global icon_instance
     load_icons()
     
-    menu = pystray.Menu(
-        pystray.MenuItem(get_start_stop_text, on_toggle_start_stop, enabled=is_start_stop_enabled),
-        pystray.MenuItem(get_capture_text, on_capture_image, enabled=is_capture_enabled),
-        pystray.MenuItem("图像拼接", on_image_stitch),
-        pystray.MenuItem("参数设置", on_config),
-        pystray.MenuItem("应用工具", pystray.Menu(
-            pystray.MenuItem("生成甘特", on_generate_gantt)
-        ), enabled=is_tools_enabled),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("退出", on_exit)
-    )
+    # Create initial tray menu with current language
+    menu = create_tray_menu()
     
     icon_instance = pystray.Icon(
         'vsDriverbox',
         icon=ICONS['offline'], # 恢复为 offline 启动，符合原逻辑
-        title='Vision Driver Box',
+        title=f'Vision Driver Box v{APP_VERSION}',
         menu=menu
     )
 
@@ -474,7 +690,7 @@ def setup_tray():
             old_icon = icon_instance.icon
             icon_instance.icon = ICONS['standby'] # 强制切换到 standby
             time.sleep(0.5) # 给 Windows 足够的系统时间来缓存这个新图标
-            icon_instance.notify("软件已成功启动并运行在后台", title="Vision Driver Box")
+            icon_instance.notify(translator.t('notifications.app_started'), title=translator.t('notifications.app_title'))
             time.sleep(2.0) # 保持时间加长，确保气泡弹出期间图标资源有效
             if not is_started:
                 icon_instance.icon = old_icon
@@ -484,6 +700,36 @@ def setup_tray():
     icon_instance.run()
 
 if __name__ == '__main__':
+    # Support for PyInstaller bundled executables
+    multiprocessing.freeze_support()
+    from utils.clock_trace import start_application
+    start_application('box')
+    if '--verify-early-y-send' in sys.argv:
+        from drivers.camera.EarlyRowsVerification import run
+        run()
+        raise SystemExit(0)
+    if '--verify-rip-trace' in sys.argv:
+        from utils.rip_trace_verification import main as verify_rip_trace
+        verify_rip_trace()
+        raise SystemExit(0)
+    if '--offline-verify-plc-trace' in sys.argv:
+        from utils.plc_camera_trace_verification import main as verify_plc_trace
+        verify_plc_trace()
+        sys.exit(0)
+    if '--offline-verify-band-bounds' in sys.argv:
+        from drivers.camera.BandBoundsVerification import main as verify_band_bounds
+        verify_band_bounds()
+        sys.exit(0)
+    if '--offline-verify-rip' in sys.argv:
+        from utils.rip_verification import main as verify_rip
+        verify_rip()
+        sys.exit(0)
+    # Explicit no-hardware release verification; normal tray/UI path unchanged.
+    if '--offline-verify-xcont' in sys.argv:
+        from drivers.camera.OutputVerification import main as verify_output_coordinates
+        verify_output_coordinates()
+        sys.exit(0)
+    
     # 0. Single instance check using Windows Mutex
     try:
         mutex_name = u"Global\\vsDriverBox_SingleInstance_Mutex"
@@ -494,7 +740,7 @@ if __name__ == '__main__':
             # Create a hidden root for the messagebox
             root = tk.Tk()
             root.withdraw()
-            messagebox.showwarning("程序已运行", "Vision Driver Box 已经在运行中。\n请在系统托盘查找图标。")
+            messagebox.showwarning(translator.t('config_ui.warning'), f"{translator.t('config_ui.app_running')}\n{translator.t('config_ui.app_running_hint')}")
             root.destroy()
             os._exit(0)
     except Exception as e:
@@ -504,7 +750,7 @@ if __name__ == '__main__':
     # 0. Set AppUserModelID to ensure notification shows correct icon and name
     # We set this in all environments to help Windows associate notifications with the app
     try:
-        myappid = u'vsDriverBox.v1' # Consistent with AppUserModelID in Inno Setup
+        myappid = u'vsDriverBox.v1'
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
     except Exception as e:
         logger.error(f"Failed to set AppUserModelID: {e}")
@@ -514,6 +760,32 @@ if __name__ == '__main__':
 
     # 2. Sync global logger with loaded config
     logger.sync_config(config_context.config)
+    
+    # Load language setting
+    if "language" in config_context.config:
+        translator.set_language(config_context.config["language"])
 
     # 3. Setup system tray icon
     setup_tray()
+
+
+# if __name__ == "__main__":
+
+#     start_qt_viewer_process()
+
+#     #Generate a simple green square image after a delay
+#     import threading
+#     def push_another_image():
+#         cnt = 0
+#         while(True):
+#             time.sleep(2)
+#             print("push working")
+#             dummy_image_2 = np.full((300, 300), 200, dtype=np.uint8) # Light gray
+#             image_queue.put(dummy_image_2)  # Use the global image_queue for the Qt viewer
+#             cnt = cnt + 1
+#             if cnt > 10:
+#                 break
+#     threading.Thread(target=push_another_image).start()
+
+#     while(True):
+#         time.sleep(1)
